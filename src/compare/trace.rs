@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Top-level execution trace that is serialized to / deserialized from JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +51,7 @@ pub struct ExecutionTrace {
 }
 
 /// Budget / resource usage captured in a trace.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BudgetTrace {
     pub cpu_instructions: u64,
     pub memory_bytes: u64,
@@ -85,6 +85,26 @@ pub struct EventEntry {
     pub data: Option<String>,
 }
 
+impl std::fmt::Display for CallEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let indent = "  ".repeat(self.depth as usize);
+        if let Some(ref args) = self.args {
+            write!(f, "{}{}({})", indent, self.function, args)
+        } else {
+            write!(f, "{}{}()", indent, self.function)
+        }
+    }
+}
+
+impl std::fmt::Display for EventEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let contract = self.contract_id.as_deref().unwrap_or("<unknown-contract>");
+        let topics = self.topics.join(", ");
+        let data = self.data.as_deref().unwrap_or("<no-data>");
+        write!(f, "[{}] topics=[{}] data={}", contract, topics, data)
+    }
+}
+
 impl ExecutionTrace {
     /// Load an execution trace from a JSON file.
     pub fn from_file<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
@@ -103,5 +123,112 @@ impl ExecutionTrace {
         Ok(serde_json::to_string_pretty(self).map_err(|e| {
             crate::DebuggerError::FileError(format!("Failed to serialize trace: {}", e))
         })?)
+    }
+
+    pub fn manifest_path_for_trace(trace_path: &Path) -> PathBuf {
+        trace_path.with_extension("manifest.json")
+    }
+
+    pub fn to_replay_artifact_manifest(
+        &self,
+        trace_path: &Path,
+    ) -> crate::output::ReplayArtifactManifest {
+        crate::output::ReplayArtifactManifest {
+            schema_version: crate::output::SCHEMA_VERSION.to_string(),
+            artifact_group: "replay_artifacts".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            label: self.label.clone(),
+            contract: self.contract.clone(),
+            function: self.function.clone(),
+            files: vec![crate::output::ReplayArtifactFile {
+                kind: crate::output::ReplayArtifactKind::Trace,
+                path: trace_path.display().to_string(),
+                description: Some("Primary execution trace used for replay".to_string()),
+                compression: None,
+            }],
+        }
+    }
+}
+
+/// Trace schema versions this debugger knows how to replay.
+pub const SUPPORTED_TRACE_VERSIONS: &[u64] = &[1];
+
+/// Validate a raw trace JSON value before replay execution (#1288).
+///
+/// Fails fast when the file is malformed or from an unsupported schema version:
+/// it must be a JSON object, carry a supported `version` if one is present, and
+/// have the minimum fields needed to replay (a non-empty `call_sequence` or a
+/// `function`). See `docs/trace-compatibility.md`.
+pub fn validate_trace_schema(raw: &serde_json::Value) -> crate::Result<()> {
+    let obj = raw.as_object().ok_or_else(|| {
+        crate::DebuggerError::InvalidArguments("trace file must be a JSON object".to_string())
+    })?;
+
+    if let Some(version) = obj.get("version") {
+        let v = version.as_u64().ok_or_else(|| {
+            crate::DebuggerError::InvalidArguments(
+                "trace `version` must be a positive integer".to_string(),
+            )
+        })?;
+        if !SUPPORTED_TRACE_VERSIONS.contains(&v) {
+            return Err(crate::DebuggerError::InvalidArguments(format!(
+                "unsupported trace schema version {}. This debugger supports {:?}. \
+                 Re-capture the trace with a matching debugger version, or migrate the file.",
+                v, SUPPORTED_TRACE_VERSIONS
+            ))
+            .into());
+        }
+    }
+
+    let has_calls = obj
+        .get("call_sequence")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let has_function = obj
+        .get("function")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    if !has_calls && !has_function {
+        return Err(crate::DebuggerError::InvalidArguments(
+            "malformed trace: needs a non-empty `call_sequence` or a `function` field to replay"
+                .to_string(),
+        )
+        .into());
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod trace_schema_tests {
+    use super::validate_trace_schema;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_a_minimal_valid_trace() {
+        assert!(validate_trace_schema(&json!({ "function": "transfer" })).is_ok());
+        assert!(validate_trace_schema(
+            &json!({ "version": 1, "call_sequence": [{ "function": "f", "depth": 0 }] })
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn rejects_non_object() {
+        assert!(validate_trace_schema(&json!([1, 2, 3])).is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_version() {
+        let err = validate_trace_schema(&json!({ "version": 999, "function": "f" })).unwrap_err();
+        assert!(err.to_string().contains("unsupported trace schema version"));
+    }
+
+    #[test]
+    fn rejects_malformed_missing_required_fields() {
+        let err = validate_trace_schema(&json!({ "label": "no calls here" })).unwrap_err();
+        assert!(err.to_string().contains("malformed trace"));
     }
 }
